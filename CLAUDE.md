@@ -10,6 +10,7 @@ TEKTON's free uptime monitor: a GitHub Actions cron (every 10 minutes) checks ea
 ## Rules
 - Add every new client's `/api/health` to `sites.json` and push with plain git (the gh token lacks `workflow` scope). Author `hedgefundthe@gmail.com`.
 - Public repo: only public website addresses, never an admin or private URL, never a secret.
+- Status push (`statusPush` + `statusPushSecretEnv`): the env name must match `<SITE>_STATUS_PUSH_SECRET` (never `GITHUB_`/`ACTIONS_`/`RUNNER_`), the address must be https on the same host as `url`; `pushRefusal()` in `check.mjs` enforces it and a test runs it over every `sites.json` entry. The secret itself goes in the workflow `env:` from repo secrets.
 - Run locally: `node check.mjs [--only db | --skip db]` (prints results; opens no issues without `GITHUB_TOKEN`). Tests: `node --test` (no deps, no network).
 
 ## Gotchas

@@ -86,14 +86,41 @@ export async function syncIssues(results, open, gh, now = () => new Date()) {
   }
 }
 
+// sites.json is public and drives which env var is read and where it is sent, so a push is
+// allowed only for a secret named <SITE>_STATUS_PUSH_SECRET (never GITHUB_TOKEN, ACTIONS_*,
+// RUNNER_* or any other runner secret), over https, to the same host the site is checked on.
+const PUSH_SECRET_NAME = /^[A-Z][A-Z0-9_]*_STATUS_PUSH_SECRET$/;
+const RESERVED_ENV_PREFIX = /^(GITHUB|ACTIONS|RUNNER)_/;
+
+// Returns null when a site's push settings are allowed (or absent), else the reason they are not.
+export function pushRefusal(site) {
+  const hasUrl = site.statusPush !== undefined;
+  const hasEnv = site.statusPushSecretEnv !== undefined;
+  if (!hasUrl && !hasEnv) return null;
+  if (!hasUrl || !hasEnv) return "statusPush and statusPushSecretEnv must both be set";
+  const name = site.statusPushSecretEnv;
+  if (typeof name !== "string" || !PUSH_SECRET_NAME.test(name) || RESERVED_ENV_PREFIX.test(name))
+    return "statusPushSecretEnv must be named like AEVIS_STATUS_PUSH_SECRET (upper case, ending _STATUS_PUSH_SECRET, not GITHUB_/ACTIONS_/RUNNER_)";
+  let push;
+  try { push = new URL(site.statusPush); } catch { return "statusPush is not a valid URL"; }
+  if (push.protocol !== "https:") return "statusPush must be an https address";
+  let checked;
+  try { checked = new URL(site.url); } catch { return "url is not a valid URL"; }
+  if (push.host !== checked.host) return `statusPush host ${push.host} must match the checked host ${checked.host}`;
+  return null;
+}
+
 // Sends each result to a site's own status page, for sites that list `statusPush` (the
 // page's push address) and `statusPushSecretEnv` (the name of the secret holding its
-// Bearer token). A site with no secret set is skipped. A failed push is logged and
-// does not change the run: the issue is still the alarm.
+// Bearer token). Settings refused by pushRefusal are logged and skipped, as is a site
+// with no secret set. A failed push is logged and does not change the run: the issue
+// is still the alarm.
 export async function pushStatus(results, { env = process.env, fetch: fetchImpl = globalThis.fetch, now = () => new Date() } = {}) {
   const sent = [];
   for (const r of results) {
-    if (!r.statusPush || !r.statusPushSecretEnv) continue;
+    if (!r.statusPush && !r.statusPushSecretEnv) continue;
+    const refused = pushRefusal(r);
+    if (refused) { console.log(`  status push refused for ${r.name}: ${refused}`); continue; }
     const secret = env[r.statusPushSecretEnv];
     if (!secret) { console.log(`  status push skipped for ${r.name}: ${r.statusPushSecretEnv} not set`); continue; }
     const body = { ok: r.up, httpStatus: r.httpStatus ?? 0, ms: r.ms, checkedAt: now().toISOString(), source: "tekton-uptime", ...(r.commit ? { commit: r.commit } : {}) };

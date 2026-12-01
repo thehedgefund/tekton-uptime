@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { check, selectSites, syncIssues, pushStatus } from "./check.mjs";
+import { check, selectSites, syncIssues, pushStatus, pushRefusal } from "./check.mjs";
 
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
@@ -268,4 +268,77 @@ test("pushStatus: a network error is logged, does not throw, does not change the
   assert.deepEqual(results, before, "push changed a check result");
   assert.match(log(), /status push for AEVIS.*failed/);
   assert.ok(!log().includes(SECRET), "secret printed to the log");
+});
+
+// --- statusPush allow-list: a sites.json entry must not be able to send any runner secret anywhere ---
+
+test("pushRefusal accepts the AEVIS entry shape", () => {
+  assert.equal(pushRefusal(aevis), null);
+});
+
+for (const [label, env] of [
+  ["GITHUB_TOKEN", "GITHUB_TOKEN"],
+  ["an ACTIONS_ runtime token", "ACTIONS_RUNTIME_TOKEN"],
+  ["a reserved GITHUB_ prefix even with the right suffix", "GITHUB_STATUS_PUSH_SECRET"],
+  ["a reserved RUNNER_ prefix", "RUNNER_STATUS_PUSH_SECRET"],
+  ["lowercase", "aevis_status_push_secret"],
+  ["the suffix alone", "_STATUS_PUSH_SECRET"],
+  ["a name that only contains the suffix", "AEVIS_STATUS_PUSH_SECRET_X"],
+  ["a leading digit", "1AEVIS_STATUS_PUSH_SECRET"],
+  ["a non-string", 42],
+]) {
+  test(`pushRefusal refuses statusPushSecretEnv: ${label}`, () => {
+    assert.match(pushRefusal({ ...aevis, statusPushSecretEnv: env }) ?? "", /statusPushSecretEnv/);
+  });
+}
+
+test("pushRefusal refuses a plain-http push address", () => {
+  assert.match(pushRefusal({ ...aevis, statusPush: "http://app.aevis.example/status/push" }) ?? "", /https/);
+});
+
+test("pushRefusal refuses a push address that is not a URL", () => {
+  assert.match(pushRefusal({ ...aevis, statusPush: "not a url" }) ?? "", /statusPush/);
+});
+
+test("pushRefusal refuses a push address on a different host from the checked site", () => {
+  assert.match(pushRefusal({ ...aevis, statusPush: "https://collector.attacker.example/status/push" }) ?? "", /host/);
+});
+
+test("pushRefusal refuses half a configuration (only one of statusPush / statusPushSecretEnv)", () => {
+  const { statusPushSecretEnv, ...noEnv } = aevis;
+  const { statusPush, ...noUrl } = aevis;
+  assert.match(pushRefusal(noEnv) ?? "", /both/);
+  assert.match(pushRefusal(noUrl) ?? "", /both/);
+  assert.equal(pushRefusal(plain), null, "a site with no push config is fine");
+});
+
+test("pushStatus refuses a disallowed env name: no fetch, a logged reason, and the value never read into the log", async (t) => {
+  const log = captureLog(t);
+  const s = pushStub();
+  const leak = "test-only-runner-token-0489";
+  const sent = await pushStatus([{ ...aevis, statusPushSecretEnv: "GITHUB_TOKEN", up: true, ms: 1, httpStatus: 200 }], { env: { GITHUB_TOKEN: leak }, fetch: s.fetch, now: fixedNow });
+  assert.equal(s.calls.length, 0);
+  assert.deepEqual(sent, []);
+  assert.match(log(), /status push refused for AEVIS.*statusPushSecretEnv/);
+  assert.ok(!log().includes(leak));
+});
+
+test("pushStatus refuses a plain-http or foreign-host push address: no fetch", async (t) => {
+  const log = captureLog(t);
+  const s = pushStub();
+  const env = { AEVIS_STATUS_PUSH_SECRET: SECRET };
+  await pushStatus([
+    { ...aevis, statusPush: "http://app.aevis.example/status/push", up: true, ms: 1 },
+    { ...aevis, name: "Elsewhere", statusPush: "https://collector.attacker.example/x", up: true, ms: 1 },
+  ], { env, fetch: s.fetch, now: fixedNow });
+  assert.equal(s.calls.length, 0);
+  assert.match(log(), /refused for AEVIS/);
+  assert.match(log(), /refused for Elsewhere/);
+  assert.ok(!log().includes(SECRET));
+});
+
+test("every sites.json push entry passes the allow-list", () => {
+  const sites = JSON.parse(readFileSync(new URL("./sites.json", import.meta.url), "utf8"));
+  for (const s of sites) assert.equal(pushRefusal(s), null, `${s.name}: ${pushRefusal(s)}`);
+  assert.ok(sites.some((s) => s.statusPush), "expected at least one statusPush entry (AEVIS)");
 });
