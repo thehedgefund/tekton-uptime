@@ -102,7 +102,8 @@ export async function pushStatus(results, { env = process.env, fetch: fetchImpl 
       console.log(`  status push for ${r.name}: HTTP ${res.status}`);
       sent.push({ name: r.name, status: res.status });
     } catch (e) {
-      console.log(`  status push for ${r.name} failed: ${e?.message ?? e}`);
+      // Never echo the secret, even if an error message repeats the request headers.
+      console.log(`  status push for ${r.name} failed: ${String(e?.message ?? e).replaceAll(secret, "[redacted]")}`);
       sent.push({ name: r.name, status: 0 });
     }
   }
