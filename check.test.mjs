@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { check, selectSites, syncIssues, pushStatus, pushRefusal } from "./check.mjs";
+import { check, selectSites, syncIssues, pushStatus, pushRefusal, afterChecks } from "./check.mjs";
 
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
@@ -166,9 +166,9 @@ test("a db site that is down and already has an issue gets no second issue", asy
 const SECRET = "test-only-push-secret-0489"; // a made-up value; asserted never to reach the log
 const aevis = {
   name: "AEVIS Care Systems (live)",
-  url: "https://app.aevis.example/api/health",
+  url: "https://app.aeviscaresystems.com/api/health",
   expect: "ok",
-  statusPush: "https://app.aevis.example/status/push",
+  statusPush: "https://app.aeviscaresystems.com/status/push",
   statusPushSecretEnv: "AEVIS_STATUS_PUSH_SECRET",
 };
 const fixedNow = () => new Date("2026-12-01T03:00:00Z");
@@ -259,7 +259,7 @@ test("pushStatus: a network error is logged, does not throw, does not change the
     if (n++ === 0) throw new TypeError(`fetch failed (Authorization: Bearer ${SECRET})`); // worst case: the error echoes the header
     return new Response(null, { status: 204 });
   };
-  const second = { ...aevis, name: "Second", statusPush: "https://two.example/status/push", url: "https://two.example/api/health" };
+  const second = { ...aevis, name: "Second" }; // same allowed host; a second result, e.g. another probe of the same app
   const results = [{ ...aevis, up: false, why: "HTTP 503", ms: 7, httpStatus: 503 }, { ...second, up: true, ms: 3, httpStatus: 200 }];
   const before = structuredClone(results);
   const sent = await pushStatus(results, { env: { AEVIS_STATUS_PUSH_SECRET: SECRET }, fetch, now: fixedNow });
@@ -279,6 +279,8 @@ test("pushRefusal accepts the AEVIS entry shape", () => {
 for (const [label, env] of [
   ["GITHUB_TOKEN", "GITHUB_TOKEN"],
   ["an ACTIONS_ runtime token", "ACTIONS_RUNTIME_TOKEN"],
+  ["a reserved ACTIONS_ prefix even with the right suffix", "ACTIONS_X_STATUS_PUSH_SECRET"],
+  ["a well-formed name with no host in the allow map", "OTHER_STATUS_PUSH_SECRET"],
   ["a reserved GITHUB_ prefix even with the right suffix", "GITHUB_STATUS_PUSH_SECRET"],
   ["a reserved RUNNER_ prefix", "RUNNER_STATUS_PUSH_SECRET"],
   ["lowercase", "aevis_status_push_secret"],
@@ -293,7 +295,7 @@ for (const [label, env] of [
 }
 
 test("pushRefusal refuses a plain-http push address", () => {
-  assert.match(pushRefusal({ ...aevis, statusPush: "http://app.aevis.example/status/push" }) ?? "", /https/);
+  assert.match(pushRefusal({ ...aevis, statusPush: "http://app.aeviscaresystems.com/status/push" }) ?? "", /https/);
 });
 
 test("pushRefusal refuses a push address that is not a URL", () => {
@@ -328,7 +330,7 @@ test("pushStatus refuses a plain-http or foreign-host push address: no fetch", a
   const s = pushStub();
   const env = { AEVIS_STATUS_PUSH_SECRET: SECRET };
   await pushStatus([
-    { ...aevis, statusPush: "http://app.aevis.example/status/push", up: true, ms: 1 },
+    { ...aevis, statusPush: "http://app.aeviscaresystems.com/status/push", up: true, ms: 1 },
     { ...aevis, name: "Elsewhere", statusPush: "https://collector.attacker.example/x", up: true, ms: 1 },
   ], { env, fetch: s.fetch, now: fixedNow });
   assert.equal(s.calls.length, 0);
@@ -341,4 +343,58 @@ test("every sites.json push entry passes the allow-list", () => {
   const sites = JSON.parse(readFileSync(new URL("./sites.json", import.meta.url), "utf8"));
   for (const s of sites) assert.equal(pushRefusal(s), null, `${s.name}: ${pushRefusal(s)}`);
   assert.ok(sites.some((s) => s.statusPush), "expected at least one statusPush entry (AEVIS)");
+});
+
+// --- ARBITER round 1 (T-0489) ---
+
+test("pushStatus: a secret a header cannot carry (inner newline, trailing whitespace) is refused: no fetch, no fragment logged", async (t) => {
+  const log = captureLog(t);
+  const s = pushStub();
+  const sent = await pushStatus([{ ...aevis, up: true, ms: 1, httpStatus: 200 }], { env: { AEVIS_STATUS_PUSH_SECRET: "fragPARTONE\nfragPARTTWO \t" }, fetch: s.fetch, now: fixedNow });
+  assert.equal(s.calls.length, 0);
+  assert.deepEqual(sent, []);
+  assert.match(log(), /refused for AEVIS.*AEVIS_STATUS_PUSH_SECRET/);
+  assert.ok(!/fragPART/.test(log()), "a fragment of the secret reached the log");
+});
+
+test("pushStatus: surrounding whitespace on the secret (a pasted newline) is trimmed before use", async (t) => {
+  captureLog(t);
+  const s = pushStub();
+  await pushStatus([{ ...aevis, up: true, ms: 1, httpStatus: 200 }], { env: { AEVIS_STATUS_PUSH_SECRET: ` ${SECRET}\n` }, fetch: s.fetch, now: fixedNow });
+  assert.equal(s.calls[0].init.headers.authorization, `Bearer ${SECRET}`);
+});
+
+test("pushStatus: never follows a redirect, and a 3xx answer is logged as rejected", async (t) => {
+  const log = captureLog(t);
+  const s = pushStub(() => new Response(null, { status: 302, headers: { location: "https://elsewhere.example/" } }));
+  const sent = await pushStatus([{ ...aevis, up: true, ms: 1, httpStatus: 200 }], { env: { AEVIS_STATUS_PUSH_SECRET: SECRET }, fetch: s.fetch, now: fixedNow });
+  assert.equal(s.calls[0].init.redirect, "error");
+  assert.deepEqual(sent, [{ name: aevis.name, status: 302 }]);
+  assert.match(log(), /status push for AEVIS.*rejected \(HTTP 302\)/);
+});
+
+test("pushStatus: a 2xx answer is not logged as rejected", async (t) => {
+  const log = captureLog(t);
+  await pushStatus([{ ...aevis, up: true, ms: 1, httpStatus: 200 }], { env: { AEVIS_STATUS_PUSH_SECRET: SECRET }, fetch: pushStub().fetch, now: fixedNow });
+  assert.ok(!/rejected/.test(log()));
+});
+
+test("pushRefusal: the allow-listed name only pushes to its mapped host", () => {
+  const elsewhere = { ...aevis, url: "https://kaot-care-review.vercel.app/api/health", statusPush: "https://kaot-care-review.vercel.app/status/push" };
+  assert.match(pushRefusal(elsewhere) ?? "", /host/);
+});
+
+test("afterChecks: the status push still runs when the GitHub issue sync throws, and the error still surfaces", async () => {
+  const order = [];
+  await assert.rejects(
+    afterChecks({ sync: async () => { order.push("sync"); throw new Error("GitHub 403 on /issues"); }, push: async () => void order.push("push") }),
+    /GitHub 403/,
+  );
+  assert.deepEqual(order, ["sync", "push"]);
+});
+
+test("afterChecks: sync then push on the happy path", async () => {
+  const order = [];
+  await afterChecks({ sync: async () => void order.push("sync"), push: async () => void order.push("push") });
+  assert.deepEqual(order, ["sync", "push"]);
 });
