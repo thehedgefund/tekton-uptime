@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { check, selectSites, syncIssues } from "./check.mjs";
+import { check, selectSites, syncIssues, pushStatus } from "./check.mjs";
 
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
@@ -159,4 +159,113 @@ test("a db site that is down and already has an issue gets no second issue", asy
   const { calls, gh } = ghStub();
   await syncIssues([{ ...deep, up: false, why: "HTTP 503" }], [issue(9, deep.name)], gh);
   assert.deepEqual(calls, []);
+});
+
+// --- pushStatus: each result sent to a site's own status page (14b6345) ---
+
+const SECRET = "test-only-push-secret-0489"; // a made-up value; asserted never to reach the log
+const aevis = {
+  name: "AEVIS Care Systems (live)",
+  url: "https://app.aevis.example/api/health",
+  expect: "ok",
+  statusPush: "https://app.aevis.example/status/push",
+  statusPushSecretEnv: "AEVIS_STATUS_PUSH_SECRET",
+};
+const fixedNow = () => new Date("2026-12-01T03:00:00Z");
+
+// Records every push request; answers with the given reply (a Response factory or an Error to throw).
+function pushStub(reply = () => new Response(null, { status: 204 })) {
+  const calls = [];
+  const fetch = async (url, init) => {
+    calls.push({ url, init });
+    if (reply instanceof Error) throw reply;
+    return reply();
+  };
+  return { calls, fetch };
+}
+
+// Captures console.log for one test; returns everything logged as one string.
+function captureLog(t) {
+  const lines = [];
+  t.mock.method(console, "log", (...args) => void lines.push(args.join(" ")));
+  return () => lines.join("\n");
+}
+
+test("pushStatus: no fetch when the secret env var is unset", async (t) => {
+  const log = captureLog(t);
+  const s = pushStub();
+  const sent = await pushStatus([{ ...aevis, up: true, ms: 40, httpStatus: 200 }], { env: {}, fetch: s.fetch, now: fixedNow });
+  assert.equal(s.calls.length, 0);
+  assert.deepEqual(sent, []);
+  assert.match(log(), /skipped.*AEVIS_STATUS_PUSH_SECRET not set/);
+});
+
+test("pushStatus: no fetch when the secret env var is empty", async (t) => {
+  captureLog(t);
+  const s = pushStub();
+  const sent = await pushStatus([{ ...aevis, up: true, ms: 40, httpStatus: 200 }], { env: { AEVIS_STATUS_PUSH_SECRET: "" }, fetch: s.fetch, now: fixedNow });
+  assert.equal(s.calls.length, 0);
+  assert.deepEqual(sent, []);
+});
+
+test("pushStatus: sites without statusPush are never pushed, whatever the env holds", async (t) => {
+  captureLog(t);
+  const s = pushStub();
+  await pushStatus([{ ...plain, up: true, ms: 5, httpStatus: 200 }], { env: { AEVIS_STATUS_PUSH_SECRET: SECRET }, fetch: s.fetch, now: fixedNow });
+  assert.equal(s.calls.length, 0);
+});
+
+test("pushStatus: success posts JSON with the Bearer secret to the statusPush URL", async (t) => {
+  const log = captureLog(t);
+  const s = pushStub();
+  const sent = await pushStatus([{ ...aevis, up: true, ms: 40, httpStatus: 200, commit: "abc1234" }], { env: { AEVIS_STATUS_PUSH_SECRET: SECRET }, fetch: s.fetch, now: fixedNow });
+  assert.equal(s.calls.length, 1);
+  const { url, init } = s.calls[0];
+  assert.equal(url, aevis.statusPush);
+  assert.equal(init.method, "POST");
+  assert.equal(init.headers.authorization, `Bearer ${SECRET}`);
+  assert.equal(init.headers["content-type"], "application/json");
+  assert.ok(init.signal instanceof AbortSignal, "push has a timeout");
+  assert.deepEqual(JSON.parse(init.body), { ok: true, httpStatus: 200, ms: 40, checkedAt: "2026-12-01T03:00:00.000Z", source: "tekton-uptime", commit: "abc1234" });
+  assert.deepEqual(sent, [{ name: aevis.name, status: 204 }]);
+  assert.ok(!log().includes(SECRET), "secret printed to the log");
+});
+
+test("pushStatus: a down result is pushed as ok:false with httpStatus 0 when there was no answer, and no commit", async (t) => {
+  captureLog(t);
+  const s = pushStub();
+  await pushStatus([{ ...aevis, up: false, why: "no answer within 25 seconds", ms: 25000 }], { env: { AEVIS_STATUS_PUSH_SECRET: SECRET }, fetch: s.fetch, now: fixedNow });
+  assert.deepEqual(JSON.parse(s.calls[0].init.body), { ok: false, httpStatus: 0, ms: 25000, checkedAt: "2026-12-01T03:00:00.000Z", source: "tekton-uptime" });
+});
+
+test("pushStatus: a non-2xx answer is logged, does not throw, does not change the result, and never logs the secret", async (t) => {
+  const log = captureLog(t);
+  const s = pushStub(() => new Response("unauthorised", { status: 401 }));
+  const results = [{ ...aevis, up: true, ms: 40, httpStatus: 200 }, { ...plain, up: false, why: "HTTP 500", ms: 9 }];
+  const before = structuredClone(results);
+  const sent = await pushStatus(results, { env: { AEVIS_STATUS_PUSH_SECRET: SECRET }, fetch: s.fetch, now: fixedNow });
+  assert.deepEqual(sent, [{ name: aevis.name, status: 401 }]);
+  assert.deepEqual(results, before, "push changed a check result");
+  assert.match(log(), /status push for AEVIS.*HTTP 401/);
+  assert.ok(!log().includes(SECRET), "secret printed to the log");
+});
+
+test("pushStatus: a network error is logged, does not throw, does not change the result, and later sites still push", async (t) => {
+  const log = captureLog(t);
+  let n = 0;
+  const calls = [];
+  const fetch = async (url, init) => {
+    calls.push(url);
+    if (n++ === 0) throw new TypeError(`fetch failed (Authorization: Bearer ${SECRET})`); // worst case: the error echoes the header
+    return new Response(null, { status: 204 });
+  };
+  const second = { ...aevis, name: "Second", statusPush: "https://two.example/status/push", url: "https://two.example/api/health" };
+  const results = [{ ...aevis, up: false, why: "HTTP 503", ms: 7, httpStatus: 503 }, { ...second, up: true, ms: 3, httpStatus: 200 }];
+  const before = structuredClone(results);
+  const sent = await pushStatus(results, { env: { AEVIS_STATUS_PUSH_SECRET: SECRET }, fetch, now: fixedNow });
+  assert.equal(calls.length, 2, "the second site was not pushed after the first failed");
+  assert.deepEqual(sent, [{ name: aevis.name, status: 0 }, { name: "Second", status: 204 }]);
+  assert.deepEqual(results, before, "push changed a check result");
+  assert.match(log(), /status push for AEVIS.*failed/);
+  assert.ok(!log().includes(SECRET), "secret printed to the log");
 });
