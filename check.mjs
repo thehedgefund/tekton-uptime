@@ -88,9 +88,14 @@ export async function syncIssues(results, open, gh, now = () => new Date()) {
 
 // sites.json is public and drives which env var is read and where it is sent, so a push is
 // allowed only for a secret named <SITE>_STATUS_PUSH_SECRET (never GITHUB_TOKEN, ACTIONS_*,
-// RUNNER_* or any other runner secret), over https, to the same host the site is checked on.
+// RUNNER_* or any other runner secret) that is listed in PUSH_HOSTS, over https, to exactly
+// the host listed for it there, which must also be the host the site is checked on. Adding a
+// push target therefore needs a code change here, not only a sites.json edit.
 const PUSH_SECRET_NAME = /^[A-Z][A-Z0-9_]*_STATUS_PUSH_SECRET$/;
 const RESERVED_ENV_PREFIX = /^(GITHUB|ACTIONS|RUNNER)_/;
+const PUSH_HOSTS = Object.freeze({ AEVIS_STATUS_PUSH_SECRET: "app.aeviscaresystems.com" });
+// What an HTTP header value can carry without the client trimming or rejecting it (printable ASCII, no space).
+const HEADER_SAFE = /^[\x21-\x7E]+$/;
 
 // Returns null when a site's push settings are allowed (or absent), else the reason they are not.
 export function pushRefusal(site) {
@@ -104,6 +109,9 @@ export function pushRefusal(site) {
   let push;
   try { push = new URL(site.statusPush); } catch { return "statusPush is not a valid URL"; }
   if (push.protocol !== "https:") return "statusPush must be an https address";
+  const allowedHost = Object.hasOwn(PUSH_HOSTS, name) ? PUSH_HOSTS[name] : null;
+  if (!allowedHost) return `statusPushSecretEnv ${name} has no allowed host in PUSH_HOSTS (check.mjs)`;
+  if (push.host !== allowedHost) return `statusPush host ${push.host} must be ${allowedHost}, the host allowed for ${name}`;
   let checked;
   try { checked = new URL(site.url); } catch { return "url is not a valid URL"; }
   if (push.host !== checked.host) return `statusPush host ${push.host} must match the checked host ${checked.host}`;
@@ -121,12 +129,16 @@ export async function pushStatus(results, { env = process.env, fetch: fetchImpl 
     if (!r.statusPush && !r.statusPushSecretEnv) continue;
     const refused = pushRefusal(r);
     if (refused) { console.log(`  status push refused for ${r.name}: ${refused}`); continue; }
-    const secret = env[r.statusPushSecretEnv];
+    const secret = env[r.statusPushSecretEnv]?.trim();
     if (!secret) { console.log(`  status push skipped for ${r.name}: ${r.statusPushSecretEnv} not set`); continue; }
+    // A value with spaces or control characters would be trimmed or rejected by the client,
+    // and its error message could then carry fragments the redaction below cannot match.
+    if (!HEADER_SAFE.test(secret)) { console.log(`  status push refused for ${r.name}: ${r.statusPushSecretEnv} holds characters a header cannot carry`); continue; }
     const body = { ok: r.up, httpStatus: r.httpStatus ?? 0, ms: r.ms, checkedAt: now().toISOString(), source: "tekton-uptime", ...(r.commit ? { commit: r.commit } : {}) };
     try {
-      const res = await fetchImpl(r.statusPush, { method: "POST", signal: AbortSignal.timeout(15_000), headers: { authorization: `Bearer ${secret}`, "content-type": "application/json", "user-agent": "tekton-uptime/1 (+github actions)" }, body: JSON.stringify(body) });
-      console.log(`  status push for ${r.name}: HTTP ${res.status}`);
+      // redirect "error": the Bearer token goes only to the allowed host, never to wherever it redirects.
+      const res = await fetchImpl(r.statusPush, { method: "POST", redirect: "error", signal: AbortSignal.timeout(15_000), headers: { authorization: `Bearer ${secret}`, "content-type": "application/json", "user-agent": "tekton-uptime/1 (+github actions)" }, body: JSON.stringify(body) });
+      console.log(`  status push for ${r.name}: ${res.ok ? `HTTP ${res.status}` : `rejected (HTTP ${res.status})`}`);
       sent.push({ name: r.name, status: res.status });
     } catch (e) {
       // Never echo the secret, even if an error message repeats the request headers.
@@ -137,6 +149,17 @@ export async function pushStatus(results, { env = process.env, fetch: fetchImpl 
   return sent;
 }
 
+// Runs the issue sync, then the status push even if the sync threw (a GitHub API outage or
+// rate limit must not stop the status page hearing about this run); a sync error still
+// surfaces afterwards, so the run fails exactly as it did before.
+export async function afterChecks({ sync, push }) {
+  try {
+    await sync();
+  } finally {
+    await push();
+  }
+}
+
 async function main() {
   const sites = selectSites(JSON.parse(readFileSync(new URL("./sites.json", import.meta.url), "utf8")), process.argv.slice(2));
   const results = await Promise.all(sites.map((site) => check(site)));
@@ -144,17 +167,19 @@ async function main() {
 
   const token = process.env.GITHUB_TOKEN;
   const repo = process.env.GITHUB_REPOSITORY;
-  if (token && repo) {
-    const gh = (path, init = {}) =>
-      fetch(`https://api.github.com/repos/${repo}${path}`, { ...init, headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json", ...(init.headers ?? {}) } }).then(async (r) => {
-        if (!r.ok) throw new Error(`GitHub ${r.status} on ${path}: ${await r.text()}`);
-        return r.json();
-      });
-    const open = await gh("/issues?state=open&labels=down&per_page=100");
-    await syncIssues(results, open, gh);
-  }
-
-  await pushStatus(results);
+  await afterChecks({
+    sync: async () => {
+      if (!token || !repo) return;
+      const gh = (path, init = {}) =>
+        fetch(`https://api.github.com/repos/${repo}${path}`, { ...init, headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json", ...(init.headers ?? {}) } }).then(async (r) => {
+          if (!r.ok) throw new Error(`GitHub ${r.status} on ${path}: ${await r.text()}`);
+          return r.json();
+        });
+      const open = await gh("/issues?state=open&labels=down&per_page=100");
+      await syncIssues(results, open, gh);
+    },
+    push: () => pushStatus(results),
+  });
 
   // The run itself stays green: the issues are the alarm, not a red cross on every run.
   const down = results.filter((r) => !r.up).length;

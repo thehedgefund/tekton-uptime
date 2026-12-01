@@ -10,7 +10,8 @@ TEKTON's free uptime monitor: a GitHub Actions cron (every 10 minutes) checks ea
 ## Rules
 - Add every new client's `/api/health` to `sites.json` and push with plain git (the gh token lacks `workflow` scope). Author `hedgefundthe@gmail.com`.
 - Public repo: only public website addresses, never an admin or private URL, never a secret.
-- Status push (`statusPush` + `statusPushSecretEnv`): the env name must match `<SITE>_STATUS_PUSH_SECRET` (never `GITHUB_`/`ACTIONS_`/`RUNNER_`), the address must be https on the same host as `url`; `pushRefusal()` in `check.mjs` enforces it and a test runs it over every `sites.json` entry. The secret itself goes in the workflow `env:` from repo secrets.
+- Status push (`statusPush` + `statusPushSecretEnv`): the env name must match `<SITE>_STATUS_PUSH_SECRET` (never `GITHUB_`/`ACTIONS_`/`RUNNER_`) AND be listed in `PUSH_HOSTS` in `check.mjs` with its one allowed host; the address must be https on exactly that host, which must also be the host of `url`. So a new push target needs a code change, not only a `sites.json` edit. `pushRefusal()` enforces it and a test runs it over every `sites.json` entry. The secret value must be printable ASCII with no spaces (surrounding whitespace is trimmed; anything else is refused and only the env NAME is logged). Pushes never follow redirects; a non-2xx answer is logged as `rejected (HTTP n)`; a GitHub API failure in the issue sync does not stop the push.
+- Push secrets go in the `env:` of the workflow that checks that site, from repo secrets: `uptime.yml` for `ok`/`200` sites, `uptime-db.yml` for `db` probes. A push entry whose workflow lacks the secret is skipped with "not set" in the log.
 - Run locally: `node check.mjs [--only db | --skip db]` (prints results; opens no issues without `GITHUB_TOKEN`). Tests: `node --test` (no deps, no network).
 
 ## Gotchas
