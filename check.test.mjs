@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { check, selectSites, syncIssues, label, summary } from "./check.mjs";
+import { check, selectSites, syncIssues, label, summary, backUpNote } from "./check.mjs";
 
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
@@ -161,9 +161,9 @@ test("a db site that is down and already has an issue gets no second issue", asy
   assert.deepEqual(calls, []);
 });
 
-// knownDown: a site whose outage is already known and tracked elsewhere (e.g. a billing
-// suspension waiting on SD). Still probed and reported, never opens an issue.
-const genesis = { name: "GENESIS (Render API)", url: "https://genesis.example/health", expect: "200", knownDown: "T-0030 Render billing suspended" };
+// knownDown: a site whose outage is already known and tracked elsewhere.
+// Still probed and reported, never opens an issue.
+const genesis = { name: "GENESIS (Render API)", url: "https://genesis.example/health", expect: "200", knownDown: "tracked internally (T-0030)" };
 
 test("a known-down site that is down opens no issue", async () => {
   const { calls, gh } = ghStub();
@@ -176,7 +176,7 @@ test("a known-down site that is down is reported as KNOWN DOWN with its reason, 
   assert.equal(label(r), "KNOWN DOWN");
   const s = summary([{ ...plain, up: true }, r, { ...flat, up: false, why: "HTTP 500" }]);
   assert.match(s, /1 up, 1 down, 1 known down/);
-  assert.match(s, /T-0030 Render billing suspended/);
+  assert.match(s, /known down: GENESIS \(Render API\) \(tracked internally \(T-0030\)\)/);
 });
 
 test("a known-down site that comes back reports UP and closes its old issue as normal", async () => {
@@ -187,6 +187,15 @@ test("a known-down site that comes back reports UP and closes its old issue as n
   assert.deepEqual(calls.map((c) => `${c.method} ${c.path}`), ["POST /issues/1/comments", "PATCH /issues/1"]);
 });
 
+test("a known-down site that is UP again gets a reminder to remove knownDown, in the summary too", () => {
+  const r = { ...genesis, up: true, ms: 40 };
+  assert.match(backUpNote(r), /GENESIS \(Render API\) is UP again: remove its "knownDown" field/);
+  const s = summary([r, { ...plain, up: true }]);
+  assert.match(s, /2 up, 0 down, 0 known down/);
+  assert.match(s, /remove its "knownDown" field/);
+  assert.doesNotMatch(summary([{ ...plain, up: true }]), /knownDown/);
+});
+
 test("a normal site that is down still opens an issue, and reads DOWN", async () => {
   const r = { ...flat, up: false, why: "HTTP 500" };
   assert.equal(label(r), "DOWN");
@@ -195,12 +204,18 @@ test("a normal site that is down still opens an issue, and reads DOWN", async ()
   assert.deepEqual(calls.map((c) => c.body?.title), ["DOWN: African Base"]);
 });
 
-test("sites.json: GENESIS is marked knownDown; African Base checks its JSON /api/health", () => {
+test("sites.json: GENESIS is marked knownDown; African Base page every 10 min, its /api/health as a db probe", () => {
   const sites = JSON.parse(readFileSync(new URL("./sites.json", import.meta.url), "utf8"));
   const g = sites.find((s) => s.name === "GENESIS (Render API)");
   assert.match(g.knownDown, /T-0030/);
+  // The plain page every 10 min; /api/health (which always touches the database) every 30 min.
   const ab = sites.find((s) => s.name === "African Base");
-  assert.equal(ab.url, "https://african-base.vercel.app/api/health");
-  assert.equal(ab.expect, "ok");
+  assert.equal(ab.url, "https://african-base.vercel.app/");
+  assert.equal(ab.expect, "200");
+  const abDb = sites.find((s) => s.name === "African Base (database)");
+  assert.equal(abDb.url, "https://african-base.vercel.app/api/health");
+  assert.equal(abDb.expect, "db");
+  assert.deepEqual(selectSites(sites, ["--skip", "db"]).filter((s) => s.url.includes("african-base")), [ab]);
+  assert.deepEqual(selectSites(sites, ["--only", "db"]).filter((s) => s.url.includes("african-base")), [abDb]);
   for (const s of sites) if ("knownDown" in s) assert.ok(typeof s.knownDown === "string" && s.knownDown.length > 0, `${s.name}: knownDown must say why`);
 });

@@ -10,8 +10,7 @@
 // /api/health?db=1, which round-trips the database; plain /api/health never
 // touches it); "200" sites must answer 200.
 //
-// A site with "knownDown": "<why>" (an outage already tracked elsewhere, e.g. a billing
-// suspension) is still probed and printed as KNOWN DOWN, but never opens an issue. Once
+// A site with "knownDown": "<short reason>" (an outage already tracked elsewhere) is still probed and printed as KNOWN DOWN, but never opens an issue. Once
 // it answers again it reads UP and any old issue closes as normal.
 //
 //   node check.mjs              (prints results; with GITHUB_TOKEN and GITHUB_REPOSITORY, opens and closes issues)
@@ -126,7 +125,13 @@ export function summary(results) {
   const known = results.filter((r) => !r.up && r.knownDown);
   const down = results.length - up - known.length;
   const notes = known.map((r) => `\n  known down: ${r.name} (${r.knownDown})`).join("");
-  return `${up} up, ${down} down, ${known.length} known down.${notes}`;
+  const back = results.filter((r) => r.up && r.knownDown).map((r) => `\n  ${backUpNote(r)}`).join("");
+  return `${up} up, ${down} down, ${known.length} known down.${notes}${back}`;
+}
+
+// A knownDown site that answers again: the field should come out of sites.json.
+export function backUpNote(r) {
+  return `${r.name} is UP again: remove its "knownDown" field from sites.json`;
 }
 
 async function main() {
@@ -149,6 +154,7 @@ async function main() {
   await pushStatus(results);
 
   // The run itself stays green: the issues are the alarm, not a red cross on every run.
+  for (const r of results) if (r.up && r.knownDown) console.log(`  ${backUpNote(r)}`);
   console.log(`\n${summary(results)}`);
 }
 

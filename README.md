@@ -12,7 +12,7 @@ Add a line to `sites.json`: `"expect": "ok"` for a build with the kit's `/api/he
 
 ## Known-down sites
 
-For an outage that is already known and tracked elsewhere (for example a host suspended for billing, waiting on SD), add `"knownDown": "<fleet task> <why>"` to the site's entry, e.g. `"knownDown": "T-0030 Render billing suspended since 30 Sep"`. The site is still probed every run and printed as `KNOWN DOWN`, counted apart in the closing line (`n up, n down, n known down`) with its reason, but it never opens a new issue (an issue that is already open stays open). When it answers again it reads `UP` and any open issue closes as normal. Remove the field once the site is back for good. GENESIS (Render API) carries it now.
+For an outage that is already known and tracked elsewhere , add `"knownDown": "<short reason>"` to the site's entry, e.g. `"knownDown": "tracked internally (T-0030)"`. The site is still probed every run and printed as `KNOWN DOWN`, counted apart in the closing line (`n up, n down, n known down`) with its reason, but it never opens a new issue (an issue that is already open stays open). When it answers again it reads `UP`, any open issue closes as normal, and the run prints a reminder (also in the closing line) to remove the field. GENESIS (Render API) carries it now.
 
 ## Database probes
 
