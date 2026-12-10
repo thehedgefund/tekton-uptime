@@ -10,6 +10,9 @@
 // /api/health?db=1, which round-trips the database; plain /api/health never
 // touches it); "200" sites must answer 200.
 //
+// A site with "knownDown": "<short reason>" (an outage already tracked elsewhere) is still probed and printed as KNOWN DOWN, but never opens an issue. Once
+// it answers again it reads UP and any old issue closes as normal.
+//
 //   node check.mjs              (prints results; with GITHUB_TOKEN and GITHUB_REPOSITORY, opens and closes issues)
 //   node check.mjs --skip db    (every site except the database probes: uptime.yml, every 10 minutes)
 //   node check.mjs --only db    (only the database probes: uptime-db.yml, every 30 minutes, so Neon's
@@ -74,7 +77,9 @@ export async function syncIssues(results, open, gh, now = () => new Date()) {
   const title = (r) => `DOWN: ${r.name}`;
   for (const r of results) {
     const issue = open.find((i) => i.title === title(r));
-    if (!r.up && !issue) {
+    if (!r.up && !issue && r.knownDown) {
+      console.log(`  no issue for ${r.name}: known down (${r.knownDown})`);
+    } else if (!r.up && !issue) {
       await gh("/issues", { method: "POST", body: JSON.stringify({ title: title(r), labels: ["down"], body: `**${r.name}** is not answering properly.\n\n- Address: ${r.url}\n- What happened: ${r.why}\n- Checked: ${now().toISOString()} (3 tries, 20 seconds apart)\n${r.note ? `- Note: ${r.note}\n` : ""}\nThis issue closes itself when the site is back. Runbook: the site's docs/OPERATIONS.md (Monitoring), and for Render or Vercel suspensions, the billing email's Stripe link.` }) });
       console.log(`  opened an issue for ${r.name}`);
     } else if (r.up && issue) {
@@ -109,10 +114,30 @@ export async function pushStatus(results, { env = process.env, fetch: fetchImpl 
   return sent;
 }
 
+// UP, DOWN, or KNOWN DOWN (down, and marked knownDown in sites.json).
+export function label(r) {
+  return r.up ? "UP" : r.knownDown ? "KNOWN DOWN" : "DOWN";
+}
+
+// The run's closing line: known-down sites are counted apart from new outages.
+export function summary(results) {
+  const up = results.filter((r) => r.up).length;
+  const known = results.filter((r) => !r.up && r.knownDown);
+  const down = results.length - up - known.length;
+  const notes = known.map((r) => `\n  known down: ${r.name} (${r.knownDown})`).join("");
+  const back = results.filter((r) => r.up && r.knownDown).map((r) => `\n  ${backUpNote(r)}`).join("");
+  return `${up} up, ${down} down, ${known.length} known down.${notes}${back}`;
+}
+
+// A knownDown site that answers again: the field should come out of sites.json.
+export function backUpNote(r) {
+  return `${r.name} is UP again: remove its "knownDown" field from sites.json`;
+}
+
 async function main() {
   const sites = selectSites(JSON.parse(readFileSync(new URL("./sites.json", import.meta.url), "utf8")), process.argv.slice(2));
   const results = await Promise.all(sites.map((site) => check(site)));
-  for (const r of results) console.log(`${r.up ? "UP  " : "DOWN"} ${r.name.padEnd(24)} ${r.up ? `${r.ms} ms` : r.why}  ${r.url}`);
+  for (const r of results) console.log(`${label(r).padEnd(10)} ${r.name.padEnd(28)} ${r.up ? `${r.ms} ms` : r.why}  ${r.url}`);
 
   const token = process.env.GITHUB_TOKEN;
   const repo = process.env.GITHUB_REPOSITORY;
@@ -129,8 +154,8 @@ async function main() {
   await pushStatus(results);
 
   // The run itself stays green: the issues are the alarm, not a red cross on every run.
-  const down = results.filter((r) => !r.up).length;
-  console.log(`\n${results.length - down} up, ${down} down.`);
+  for (const r of results) if (r.up && r.knownDown) console.log(`  ${backUpNote(r)}`);
+  console.log(`\n${summary(results)}`);
 }
 
 // Run only when executed (node check.mjs), not when the tests import check().

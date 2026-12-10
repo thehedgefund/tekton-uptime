@@ -10,6 +10,10 @@ The uptime monitor for every TEKTON live site (BUILD-PLAYBOOK §4.6, COMPLIANCE-
 
 Add a line to `sites.json`: `"expect": "ok"` for a build with the kit's `/api/health` (must answer `{"ok": true}`), `"expect": "db"` for its deep form `/api/health?db=1` (must answer `{"ok": true, "database": "up"}`: the plain form never touches the database, so only this one alerts on a database outage), or `"expect": "200"` for any page that should answer 200. Give each kit build both a plain and a `?db=1` entry. Run it now: Actions › Uptime › Run workflow (or Uptime (databases) for `db` entries).
 
+## Known-down sites
+
+For an outage that is already known and tracked elsewhere , add `"knownDown": "<short reason>"` to the site's entry, e.g. `"knownDown": "tracked internally (T-0030)"`. The site is still probed every run and printed as `KNOWN DOWN`, counted apart in the closing line (`n up, n down, n known down`) with its reason, but it never opens a new issue (an issue that is already open stays open). When it answers again it reads `UP`, any open issue closes as normal, and the run prints a reminder (also in the closing line) to remove the field. GENESIS (Render API) carries it now.
+
 ## Database probes
 
 RLWC live and review and AOII live and review each have a `?db=1` entry (`expect: "db"`). `uptime.yml` runs `node check.mjs --skip db` every 10 minutes; `uptime-db.yml` runs `node check.mjs --only db` every 30 minutes (at :07 and :37). Why the split: each deep probe wakes the site's Neon compute, Neon's free plan caps compute hours, and the health routes themselves ask for the deep form about every 30 minutes. A database outage is therefore noticed within about 35 minutes. Each run only opens or closes the issues of the sites it checked, so the two workflows never touch each other's issues.
